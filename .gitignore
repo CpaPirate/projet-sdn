@@ -1,0 +1,13 @@
+# Résultats et modèles régénérés par les scripts : on garde les dossiers, pas leur contenu
+results/*
+!results/.gitkeep
+models/*
+!models/.gitkeep
+
+# Captures réseau
+*.pcap
+
+# Python
+__pycache__/
+*.pyc
+.venv/
