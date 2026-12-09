@@ -2,6 +2,8 @@ services:
   pox:
     build: ./docker/pox
     container_name: pox
+    command: ["python3", "pox.py", "log.level", "--INFO", "--sdn_controller=DEBUG",
+              "openflow.of_01", "--port=6633", "sdn_controller", "--interval=2"]
     volumes:
       - ./pox/ext:/opt/pox/ext
       - ./results:/opt/sdn/results
