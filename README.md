@@ -29,8 +29,8 @@ Prérequis : hôte Linux avec Docker, Docker Compose et le module noyau `openvsw
 | 1 | Environnement Docker Compose (Mininet + POX) | Fait | `phase-1` |
 | 2 | Topologie : 2 sous-réseaux, routeur r1, switchs OpenFlow | Fait | `phase-2` |
 | 3 | Contrôleur POX personnalisé et collecte des statistiques | Fait | `phase-3` |
-| 4 | Trafic légitime et mesures de référence | À faire | |
-| 5 | Attaques ARP spoofing et DoS | À faire | |
+| 4 | Trafic légitime et mesures de référence | Fait | `phase-4` |
+| 5 | Attaques ARP spoofing et DoS | Fait | `phase-5` |
 | 6 | Détection (règles ARP, Machine Learning DoS) | À faire | |
 | 7 | Mitigation via le contrôleur | À faire | |
 | 8 | Automatisation complète | À faire | |
