@@ -1,12 +1,11 @@
-"""Contrôleur SDN du projet : acheminement, inspection ARP et collecte de statistiques.
-
-Lancement : pox.py openflow.of_01 --port=6633 sdn_controller --interval=2
-"""
+"""Contrôleur SDN : acheminement, détection ARP, collecte de stats et détection DoS (ML)."""
 import csv
 import math
 import os
 import time
 from collections import Counter, defaultdict
+
+import numpy as np
 
 from pox.core import core
 import pox.openflow.libopenflow_01 as of
@@ -16,11 +15,23 @@ from pox.lib.util import dpid_to_str
 
 log = core.getLogger()
 
-PRIO_FORWARD = 100    # règles d'acheminement
-PRIO_ARP = 1000       # tout l'ARP vers le contrôleur
-PRIO_BLOCK = 2000     # règles de blocage (phase 7)
-IDLE_TIMEOUT = 10     # une règle inutilisée pendant 10 s disparaît
-HARD_TIMEOUT = 30     # une règle disparaît au bout de 30 s quoi qu'il arrive
+PRIO_FORWARD = 100
+PRIO_ARP = 1000
+PRIO_BLOCK = 2000
+IDLE_TIMEOUT = 10
+HARD_TIMEOUT = 30
+MODEL_PATH = '/opt/sdn/models/dos_model.joblib'
+
+TRUST = {
+    (1, '10.0.1.10'):  ('00:00:00:00:01:10', 1),
+    (1, '10.0.1.11'):  ('00:00:00:00:01:11', 2),
+    (1, '10.0.1.12'):  ('00:00:00:00:01:12', 3),
+    (1, '10.0.1.254'): ('00:00:00:00:01:fe', 4),
+    (2, '10.0.2.10'):  ('00:00:00:00:02:10', 1),
+    (2, '10.0.2.11'):  ('00:00:00:00:02:11', 2),
+    (2, '10.0.2.20'):  ('00:00:00:00:02:20', 3),
+    (2, '10.0.2.254'): ('00:00:00:00:02:fe', 4),
+}
 
 FEATURES = ['timestamp', 'dpid', 'n_flows', 'packet_in_rate', 'new_flow_rate',
             'avg_pkts_per_flow', 'avg_bytes_per_flow', 'small_flow_ratio',
@@ -28,7 +39,6 @@ FEATURES = ['timestamp', 'dpid', 'n_flows', 'packet_in_rate', 'new_flow_rate',
 
 
 def entropy(values):
-    """Entropie de Shannon (en bits) d'une liste de valeurs."""
     counts = Counter(values)
     total = sum(counts.values())
     if total == 0:
@@ -40,9 +50,21 @@ class SdnController(object):
 
     def __init__(self, interval, results_dir):
         self.interval = interval
-        self.mac_to_port = defaultdict(dict)   # dpid -> {adresse MAC: port}
-        self.packet_in = defaultdict(int)      # dpid -> PacketIn reçus dans la fenêtre
-        self.new_flows = defaultdict(int)      # dpid -> règles installées dans la fenêtre
+        self.mac_to_port = defaultdict(dict)
+        self.packet_in = defaultdict(int)
+        self.new_flows = defaultdict(int)
+        self.arp_alerts = 0
+        self.dos_streak = defaultdict(int)   # fenêtres d'attaque consécutives par switch
+
+        # Chargement du modèle de détection DoS (facultatif)
+        self.model = self.scaler = self.model_feats = None
+        try:
+            import joblib
+            data = joblib.load(MODEL_PATH)
+            self.model, self.scaler, self.model_feats = data['model'], data['scaler'], data['features']
+            log.info('Modele DoS charge depuis %s', MODEL_PATH)
+        except Exception as e:
+            log.warning('Modele DoS absent (%s) : detection DoS desactivee', e)
 
         os.makedirs(results_dir, exist_ok=True)
         name = 'features_%s.csv' % time.strftime('%Y%m%d_%H%M%S')
@@ -56,7 +78,6 @@ class SdnController(object):
         log.info('Controleur pret : statistiques toutes les %s s dans %s',
                  interval, self.csv_path)
 
-    # ---------- Connexion d'un switch ----------
     def _handle_ConnectionUp(self, event):
         msg = of.ofp_flow_mod()
         msg.priority = PRIO_ARP
@@ -66,7 +87,6 @@ class SdnController(object):
         log.info('Switch %s connecte : regle ARP -> controleur installee',
                  dpid_to_str(event.dpid))
 
-    # ---------- Paquet remonté au contrôleur ----------
     def _handle_PacketIn(self, event):
         packet = event.parsed
         if not packet.parsed:
@@ -77,7 +97,7 @@ class SdnController(object):
 
         if packet.type == ethernet.ARP_TYPE:
             if not self.check_arp(event, packet.payload):
-                return                           # ARP refusé (phase 6)
+                return
             self._forward(event, packet, install=False)
         else:
             self._forward(event, packet, install=True)
@@ -90,7 +110,7 @@ class SdnController(object):
             self._packet_out(event, of.OFPP_FLOOD)
             return
         if out_port == event.port:
-            return                               # jamais renvoyé par son port d'arrivée
+            return
         if install:
             msg = of.ofp_flow_mod()
             msg.match = of.ofp_match.from_packet(packet, event.port)
@@ -98,7 +118,7 @@ class SdnController(object):
             msg.idle_timeout = IDLE_TIMEOUT
             msg.hard_timeout = HARD_TIMEOUT
             msg.actions.append(of.ofp_action_output(port=out_port))
-            msg.data = event.ofp                 # transmet aussi le paquet en attente
+            msg.data = event.ofp
             event.connection.send(msg)
             self.new_flows[event.dpid] += 1
         else:
@@ -111,19 +131,37 @@ class SdnController(object):
         msg.actions.append(of.ofp_action_output(port=port))
         event.connection.send(msg)
 
-    # ---------- Points d'accroche pour la détection (phase 6) ----------
     def check_arp(self, event, arp_pkt):
-        """Renvoie True si le paquet ARP est accepté. Pour l'instant : tout est accepté."""
-        log.debug('ARP %s : %s est a %s (switch %s, port %s)',
-                  'reponse' if arp_pkt.opcode == arp_pkt.REPLY else 'requete',
-                  arp_pkt.protosrc, arp_pkt.hwsrc, dpid_to_str(event.dpid), event.port)
-        return True
+        ip = str(arp_pkt.protosrc)
+        mac = str(arp_pkt.hwsrc)
+        trusted = TRUST.get((event.dpid, ip))
+        if trusted is None:
+            return True
+        exp_mac, exp_port = trusted
+        if mac == exp_mac and event.port == exp_port:
+            return True
+        self.arp_alerts += 1
+        log.warning('ALERTE ARP SPOOFING sur %s : %s pretend etre %s '
+                    '(attendu MAC %s port %s, vu MAC %s port %s)',
+                    dpid_to_str(event.dpid), mac, ip, exp_mac, exp_port, mac, event.port)
+        return False
 
     def analyze_window(self, features):
-        """Appelée à chaque fenêtre de statistiques. Accueillera le modèle de ML."""
-        pass
+        """Prédit si la fenêtre courante est une attaque DoS, via le modèle de ML."""
+        if self.model is None:
+            return
+        x = np.array([[features[k] for k in self.model_feats]])
+        pred = int(self.model.predict(self.scaler.transform(x))[0])
+        dpid = features['dpid']
+        if pred == 1:
+            self.dos_streak[dpid] += 1
+            if self.dos_streak[dpid] == 2:   # 2 fenêtres de suite => alerte
+                log.warning('ALERTE DoS sur %s : %.0f PacketIn/s, %.0f nouveaux flux/s',
+                            dpid_to_str(dpid), features['packet_in_rate'],
+                            features['new_flow_rate'])
+        else:
+            self.dos_streak[dpid] = 0
 
-    # ---------- Statistiques ----------
     def _request_stats(self):
         for connection in core.openflow._connections.values():
             connection.send(of.ofp_stats_request(body=of.ofp_flow_stats_request()))

@@ -31,6 +31,6 @@ Prérequis : hôte Linux avec Docker, Docker Compose et le module noyau `openvsw
 | 3 | Contrôleur POX personnalisé et collecte des statistiques | Fait | `phase-3` |
 | 4 | Trafic légitime et mesures de référence | Fait | `phase-4` |
 | 5 | Attaques ARP spoofing et DoS | Fait | `phase-5` |
-| 6 | Détection (règles ARP, Machine Learning DoS) | À faire | |
+| 6 | Détection (règles ARP, Machine Learning DoS) | Fait | `phase-6` |
 | 7 | Mitigation via le contrôleur | À faire | |
 | 8 | Automatisation complète | À faire | |

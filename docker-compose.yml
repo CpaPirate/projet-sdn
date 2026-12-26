@@ -6,6 +6,7 @@ services:
               "openflow.of_01", "--port=6633", "sdn_controller", "--interval=2"]
     volumes:
       - ./pox/ext:/opt/pox/ext
+      - ./ml:/opt/sdn/ml
       - ./results:/opt/sdn/results
       - ./models:/opt/sdn/models
     networks:
