@@ -1,4 +1,4 @@
-"""Contrôleur SDN : acheminement, détection ARP, collecte de stats et détection DoS (ML)."""
+"""Contrôleur SDN : acheminement, détection ARP, détection DoS (ML) et mitigation."""
 import csv
 import math
 import os
@@ -20,6 +20,11 @@ PRIO_ARP = 1000
 PRIO_BLOCK = 2000
 IDLE_TIMEOUT = 10
 HARD_TIMEOUT = 30
+BLOCK_SECONDS = 30
+GATEWAY_PORT = 4
+DOS_PORT_MIN_RATE = 100     # SYN/s au-delà desquels un port est jugé attaquant
+TCP_SYN = 0x02
+TCP_ACK = 0x10
 MODEL_PATH = '/opt/sdn/models/dos_model.joblib'
 
 TRUST = {
@@ -48,15 +53,17 @@ def entropy(values):
 
 class SdnController(object):
 
-    def __init__(self, interval, results_dir):
+    def __init__(self, interval, defense, results_dir):
         self.interval = interval
+        self.defense = defense
         self.mac_to_port = defaultdict(dict)
         self.packet_in = defaultdict(int)
         self.new_flows = defaultdict(int)
+        self.port_syn = defaultdict(lambda: defaultdict(int))  # dpid -> {port: nb de SYN}
         self.arp_alerts = 0
-        self.dos_streak = defaultdict(int)   # fenêtres d'attaque consécutives par switch
+        self.dos_streak = defaultdict(int)
+        self.blocked = set()
 
-        # Chargement du modèle de détection DoS (facultatif)
         self.model = self.scaler = self.model_feats = None
         try:
             import joblib
@@ -75,8 +82,8 @@ class SdnController(object):
 
         core.openflow.addListeners(self)
         Timer(interval, self._request_stats, recurring=True)
-        log.info('Controleur pret : statistiques toutes les %s s dans %s',
-                 interval, self.csv_path)
+        log.info('Controleur pret (defense=%s) : stats toutes les %s s dans %s',
+                 defense, interval, self.csv_path)
 
     def _handle_ConnectionUp(self, event):
         msg = of.ofp_flow_mod()
@@ -94,6 +101,10 @@ class SdnController(object):
         dpid = event.dpid
         self.packet_in[dpid] += 1
         self.mac_to_port[dpid][packet.src] = event.port
+
+        tcp = packet.find('tcp')
+        if tcp is not None and (tcp.flags & TCP_SYN) and not (tcp.flags & TCP_ACK):
+            self.port_syn[dpid][event.port] += 1
 
         if packet.type == ethernet.ARP_TYPE:
             if not self.check_arp(event, packet.payload):
@@ -147,7 +158,6 @@ class SdnController(object):
         return False
 
     def analyze_window(self, features):
-        """Prédit si la fenêtre courante est une attaque DoS, via le modèle de ML."""
         if self.model is None:
             return
         x = np.array([[features[k] for k in self.model_feats]])
@@ -155,12 +165,35 @@ class SdnController(object):
         dpid = features['dpid']
         if pred == 1:
             self.dos_streak[dpid] += 1
-            if self.dos_streak[dpid] == 2:   # 2 fenêtres de suite => alerte
+            if self.dos_streak[dpid] == 2:
                 log.warning('ALERTE DoS sur %s : %.0f PacketIn/s, %.0f nouveaux flux/s',
                             dpid_to_str(dpid), features['packet_in_rate'],
                             features['new_flow_rate'])
+                self.mitigate_dos(dpid)
         else:
             self.dos_streak[dpid] = 0
+
+    def mitigate_dos(self, dpid):
+        if self.defense != 'on':
+            return
+        syns = self.port_syn[dpid]
+        candidates = {p: c for p, c in syns.items() if p != GATEWAY_PORT}
+        if not candidates:
+            return
+        port = max(candidates, key=candidates.get)
+        if candidates[port] / self.interval < DOS_PORT_MIN_RATE:
+            return                               # pas de source de flood directement ici
+        if (dpid, port) in self.blocked:
+            return
+        msg = of.ofp_flow_mod()
+        msg.priority = PRIO_BLOCK
+        msg.match.in_port = port
+        msg.hard_timeout = BLOCK_SECONDS
+        core.openflow.sendToDPID(dpid, msg)      # aucune action = paquet jeté
+        self.blocked.add((dpid, port))
+        Timer(BLOCK_SECONDS, lambda: self.blocked.discard((dpid, port)))
+        log.warning('MITIGATION : port %s de %s bloque %s s (%.0f SYN/s)',
+                    port, dpid_to_str(dpid), BLOCK_SECONDS, candidates[port] / self.interval)
 
     def _request_stats(self):
         for connection in core.openflow._connections.values():
@@ -183,12 +216,13 @@ class SdnController(object):
             'n_src_ips': len(set(src_ips)),
             'src_ip_entropy': round(entropy(src_ips), 4),
         }
-        self.packet_in[dpid] = 0
-        self.new_flows[dpid] = 0
         self.csv.writerow(features)
         self.csv_file.flush()
         self.analyze_window(features)
+        self.packet_in[dpid] = 0
+        self.new_flows[dpid] = 0
+        self.port_syn[dpid] = defaultdict(int)
 
 
-def launch(interval=2, results_dir='/opt/sdn/results'):
-    core.registerNew(SdnController, float(interval), results_dir)
+def launch(interval=2, defense='on', results_dir='/opt/sdn/results'):
+    core.registerNew(SdnController, float(interval), defense, results_dir)

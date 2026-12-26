@@ -32,5 +32,5 @@ Prérequis : hôte Linux avec Docker, Docker Compose et le module noyau `openvsw
 | 4 | Trafic légitime et mesures de référence | Fait | `phase-4` |
 | 5 | Attaques ARP spoofing et DoS | Fait | `phase-5` |
 | 6 | Détection (règles ARP, Machine Learning DoS) | Fait | `phase-6` |
-| 7 | Mitigation via le contrôleur | À faire | |
+| 7 | Mitigation via le contrôleur (blocage OpenFlow) | Fait | `phase-7` |
 | 8 | Automatisation complète | À faire | |
