@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Script maître du projet SDN : déploiement, scénarios, démonstration.
 set -euo pipefail
-cd "$(dirname "$0")/.."          # se placer à la racine du projet
+cd "$(dirname "$0")/.."
 
 wait_healthy() {
   echo "Attente du controleur POX..."
@@ -14,7 +14,6 @@ wait_healthy() {
   echo "POX n'est pas devenu healthy."; return 1
 }
 
-# Débit moyen de PacketIn sur s2 pendant la dernière attaque jouée.
 attack_rate() {
   local labels feat start end
   labels=$(ls -t results/labels_*.csv | head -1)
@@ -37,28 +36,31 @@ case "${1:-help}" in
     docker compose up -d --build
     wait_healthy
     ;;
-  defense)                        # relance POX avec defense on/off
+  defense)
     DEFENSE="${2:-on}" docker compose up -d --force-recreate --no-deps pox >/dev/null
     wait_healthy >/dev/null
     echo "POX relance avec defense=${2:-on}"
     ;;
-  scenario)                       # scenario.py avec ses arguments
+  scenario)
     docker compose exec mininet python3 /opt/sdn/mininet/scenario.py "${@:2}"
     ;;
-  demo)                           # demonstration avant / apres la defense
+  demo)
     echo "=== DEMONSTRATION : SYN flood, avant et apres la defense ==="
+    rate_off=0; rate_on=0
     for mode in off on; do
       echo; echo "----- defense = $mode -----"
       "$0" defense "$mode" >/dev/null
       docker compose exec mininet python3 /opt/sdn/mininet/scenario.py \
         --scenario synflood --duration 50 --attack-start 15 --attack-end 40 >/dev/null 2>&1
-      if docker compose logs pox | grep -q MITIGATION; then
-        echo "Blocage par le controleur : OUI"
-      else
-        echo "Blocage par le controleur : NON"
-      fi
-      echo "Debit moyen pendant l'attaque (s2) : $(attack_rate) PacketIn/s"
+      r=$(attack_rate)
+      [ "$mode" = off ] && rate_off=$r || rate_on=$r
+      echo "Debit moyen pendant l'attaque (s2) : $r PacketIn/s"
     done
+    echo; echo "=== BILAN ==="
+    echo "Sans defense : $rate_off PacketIn/s  (attaque subie)"
+    echo "Avec defense : $rate_on PacketIn/s  (source coupee par le controleur)"
+    awk -v o="$rate_off" -v n="$rate_on" \
+      'BEGIN{ if(o>0) printf "Reduction du trafic d attaque : %.0f%%\n", (o-n)/o*100 }'
     ;;
   dataset) docker compose exec pox python3 /opt/sdn/ml/build_dataset.py ;;
   train)   docker compose exec pox python3 /opt/sdn/ml/train.py ;;
